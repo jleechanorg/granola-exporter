@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>ai.hermes.schedule.granola-to-drive</string>
+
+    <!--
+      ai.hermes.schedule.granola-to-drive — Hermes Granola export pipeline.
+
+      Runs scripts/granola-to-drive.py every hour. Pulls the latest Granola
+      meeting notes (HTTPS to https://mcp.granola.ai/mcp with OAuth creds at
+      ~/.mcporter/credentials.json), creates a Google Doc per new meeting via
+      gws drive files create, sends an email report to the configured
+      recipient, and posts a summary message to the configured Slack channel.
+
+      Source: https://github.com/jleechanorg/granola-exporter
+    -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/jleechan/.hermes/scripts/launchd-env-wrapper.sh</string>
+        <string>/usr/bin/python3</string>
+        <string>/Users/jleechan/.hermes/scripts/granola-to-drive.py</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>/Users/jleechan</string>
+        <key>PATH</key>
+        <string>/Users/jleechan/.nvm/versions/node/v22.22.0/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <!-- Slack post-token plumbed via launchd-env-wrapper.sh source chain -->
+        <key>SLACK_BOT_TOKEN</key>
+        <string>REPLACE_AT_INSTALL</string>
+        <!-- Pipeline knobs -->
+        <key>GRANOLA_RECIPIENT_EMAIL</key>
+        <string>jleechan@worldarchitect.ai</string>
+        <key>GRANOLA_SENDER_ACCOUNT</key>
+        <string>jleechan@gmail.com</string>
+        <key>GRANOLA_SLACK_CHANNEL</key>
+        <string>C0AJQ5M0A0Y</string>
+        <key>GRANOLA_LOOKBACK_DAYS</key>
+        <string>1</string>
+    </dict>
+
+    <key>StartInterval</key>
+    <integer>3600</integer>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>StandardOutPath</key>
+    <string>/Users/jleechan/.hermes/logs/granola-to-drive.launchd.out.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/jleechan/.hermes/logs/granola-to-drive.launchd.err.log</string>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/jleechan</string>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>ThrottleInterval</key>
+    <integer>600</integer>
+</dict>
+</plist>
