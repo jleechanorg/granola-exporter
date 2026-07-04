@@ -1,29 +1,34 @@
 #!/usr/bin/env python3
 """
-granola-to-drive.py — Hermes launchd pipeline.
+granola-to-drive.py — Hermes launchd pipeline (email-only).
 
-Fetches Granola meeting notes (curl against https://mcp.granola.ai/mcp),
-exports each meeting's transcript + AI summary to a Google Doc via gws,
-sends an email report to the configured recipient, and posts a summary
-message to a Slack channel.
+Fetches Granola meeting notes (HTTPS against https://mcp.granola.ai/mcp),
+and emails AI notes for any newly-exported meetings to the configured
+recipient. Silent (exit 0) when there is nothing new to send.
 
 Defaults align with the original launchd job label
 `ai.hermes.schedule.granola-to-drive`. Override behavior via env vars
-(GRANOLA_RECIPIENT_EMAIL, GRANOLA_SLACK_CHANNEL, GRANOLA_DRIVE_FOLDER_ID).
+(GRANOLA_RECIPIENT_EMAIL, GRANOLA_SENDER_ACCOUNT, GRANOLA_LOOKBACK_DAYS).
 
 Granola CLI auth note: `/Users/jleechan/.local/bin/granola` is a Bun
 binary that uses `~/.config/granola-cli/mcporter.json` → OAuth to
 https://mcp.granola.ai/mcp. We bypass it and call the MCP HTTP endpoint
-directly with curl, reading the access_token from
+directly with urllib, reading the access_token from
 `~/.mcporter/credentials.json` so we don't depend on the MCP daemon.
+
+Granola account note: the connected Granola workspace is whichever Google
+account the user authorized in `granola auth` / the local browser OAuth
+flow. The user requested `jleechan@worldarchitect.ai`. If the stored
+token resolves to a different account (e.g. jleechan@gmail.com), re-run
+`granola auth` once interactively and the browser will open
+worldarchitect.ai OAuth.
 
 Gmail auth note: `gog --account=jleechan@gmail.com gmail send` works in
 this environment, but `jleechan@worldarchitect.ai` does NOT — the
 firebase-adminsdk service account at /Users/jleechan/serviceAccountKey.json
 has no Workspace domain-wide delegation configured, so impersonation
-fails with `401 unauthorized_client`. To email AS worldarchitect.ai, an
-admin must run `gog auth add jleechan@worldarchitect.ai --services gmail`
-interactively OR enable DWD for service-account client_id
+fails with `401 unauthorized_client`. To email AS worldarchitect.ai an
+admin must enable DWD for service-account client_id
 115856862775645064959. We send via gmail and route to the user's
 requested destination address.
 """
@@ -49,11 +54,10 @@ STATE_DIR = HOME / ".hermes" / "state"
 STATE_PATH = STATE_DIR / "granola-uploaded.json"
 LOG_DIR = HOME / ".hermes" / "logs"
 
-DEFAULT_RECIPIENT = "jleechan@worldarchitect.ai"
+DEFAULT_RECIPIENT = "jleechan@gmail.com"
 DEFAULT_SENDER_ACCOUNT = "jleechan@gmail.com"
-DEFAULT_SLACK_CHANNEL = "C0AJQ5M0A0Y"  # #ai-general (home channel)
-DEFAULT_DRIVE_FOLDER_ID = os.environ.get("GRANOLA_DRIVE_FOLDER_ID", "")
-DEFAULT_LOOKBACK_DAYS = int(os.environ.get("GRANOLA_LOOKBACK_DAYS", "1"))
+DEFAULT_LOOKBACK_DAYS = int(os.environ.get("GRANOLA_LOOKBACK_DAYS", "7"))
+MAX_BODY_BYTES = 50 * 1024  # keep email body under ~50KB
 
 
 # ---------- helpers --------------------------------------------------------
@@ -228,8 +232,6 @@ def fetch_all_meetings(token: str) -> List[Dict[str, Any]]:
         except Exception as exc:  # noqa: BLE001
             log(f"query({probe}) failed: {exc}")
 
-    # Step 3: explicit doc-id enumeration as a last resort — if the user
-    # passes --doc-ids on CLI we fetch each by id. Cheap belt-and-suspenders.
     return list(seen.values())
 
 
@@ -244,76 +246,46 @@ def fetch_meeting_detail(token: str, meeting_id: str) -> Dict[str, Any]:
         return {"raw": text}
 
 
-def fetch_meeting_transcript(token: str, meeting_id: str) -> str:
-    resp = mcp_call(
-        "get_meeting_transcript", {"meeting_id": meeting_id}, _token=token
-    )
-    return extract_text(resp.get("result", {}).get("content", []))
+def meeting_has_notes(meeting: Dict[str, Any]) -> bool:
+    """Return True only when the meeting has actual AI notes content.
+
+    Granola's list_meetings surfaces both recorded-and-transcribed
+    meetings AND empty placeholder rows. We only treat a meeting as
+    "new to email" if it carries a real notes/summary/private_notes
+    payload — not just a title.
+    """
+    for key in ("notes", "summary", "private_notes", "ai_notes"):
+        val = meeting.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+        if isinstance(val, (dict, list)) and val:
+            return True
+    return False
+
+
+def extract_notes(meeting: Dict[str, Any]) -> str:
+    """Pick the best available notes payload, preferring 'notes'."""
+    for key in ("notes", "summary", "private_notes", "ai_notes"):
+        val = meeting.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+        if isinstance(val, (dict, list)) and val:
+            return json.dumps(val, indent=2)
+    return ""
 
 
 def load_state() -> Dict[str, Any]:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     if not STATE_PATH.exists():
-        return {"uploaded": {}}
+        return {"emailed": {}}
     try:
         return json.loads(STATE_PATH.read_text())
     except Exception:  # noqa: BLE001
-        return {"uploaded": {}}
+        return {"emailed": {}}
 
 
 def save_state(state: Dict[str, Any]) -> None:
     STATE_PATH.write_text(json.dumps(state, indent=2, sort_keys=True))
-
-
-def create_gdoc(title: str, markdown_body: str) -> Optional[str]:
-    """Create a Google Doc via gws Drive/Docs API and return its web URL.
-
-    Uses the multi-step flow:
-      1. drive.files.create with mimeType=text/markdown (or application/vnd.google-apps.document if conversion supported)
-      2. If text/markdown, then drive.files.update to convert with target mime=document.
-    """
-    # Write the markdown to a tmp file for upload.
-    tmp = LOG_DIR / f"granola-doc-{int(time.time())}.md"
-    tmp.write_text(f"# {title}\n\n{markdown_body}\n")
-    try:
-        # Step 1: create the file as a Google Doc via convert=true semantics.
-        # The gws CLI exposes drive.files.create which supports --upload for media.
-        folder_args = []
-        if DEFAULT_DRIVE_FOLDER_ID:
-            folder_args = ["--params", json.dumps({"folderId": DEFAULT_DRIVE_FOLDER_ID})]
-        proc = subprocess.run(
-            [
-                "gws", "drive", "files", "create",
-                "--params", json.dumps({
-                    "name": title,
-                    "mimeType": "application/vnd.google-apps.document",
-                }),
-                "--upload", str(tmp),
-                "--upload-content-type", "text/markdown",
-                *folder_args,
-            ],
-            capture_output=True, text=True, timeout=120,
-        )
-        if proc.returncode != 0:
-            log(f"gws drive files create failed: {proc.stderr.strip()}")
-            return None
-        out = proc.stdout.strip()
-        try:
-            data = json.loads(out)
-        except Exception:
-            data = {}
-        # gws may wrap as {result: ...} or return raw; handle both.
-        result = data.get("result") if isinstance(data, dict) else data
-        file_id = (result or {}).get("id") if isinstance(result, dict) else None
-        web_view_link = (result or {}).get("webViewLink") if isinstance(result, dict) else None
-        if file_id and not web_view_link:
-            web_view_link = f"https://docs.google.com/document/d/{file_id}/edit"
-        return web_view_link
-    finally:
-        try:
-            tmp.unlink()
-        except Exception:  # noqa: BLE001
-            pass
 
 
 def send_email_report(subject: str, body: str, recipient: str,
@@ -334,156 +306,159 @@ def send_email_report(subject: str, body: str, recipient: str,
     return True
 
 
-def post_slack(channel: str, text: str) -> bool:
-    bot_token = os.environ.get("SLACK_BOT_TOKEN") or os.environ.get("HERMES_SLACK_BOT_TOKEN")
-    if not bot_token:
-        log("no SLACK_BOT_TOKEN in env; skipping slack post")
-        return False
-    payload = json.dumps({"channel": channel, "text": text}).encode()
-    req = urlreq.Request(
-        "https://slack.com/api/chat.postMessage",
-        data=payload,
-        headers={
-            "Authorization": f"Bearer {bot_token}",
-            "Content-Type": "application/json; charset=utf-8",
-        },
-        method="POST",
-    )
-    try:
-        with urlreq.urlopen(req, timeout=20) as resp:
-            data = json.loads(resp.read())
-        if not data.get("ok"):
-            log(f"slack chat.postMessage error: {data.get('error')}")
-            return False
-        return True
-    except urlerr.URLError as exc:
-        log(f"slack post failed: {exc}")
-        return False
+def render_email_body(meetings: List[Dict[str, Any]]) -> str:
+    """Build the email body for the given meetings.
 
-
-def render_markdown(meeting: Dict[str, Any], transcript: str) -> str:
-    title = meeting.get("title") or "Untitled meeting"
-    created = meeting.get("created_at") or meeting.get("start_time") or ""
-    parts = [f"_Exported {now_iso()} from Granola_", "", "## Notes", ""]
-    notes = meeting.get("notes") or meeting.get("summary") or meeting.get("private_notes")
-    if notes:
-        parts.append(str(notes))
+    Keeps the body under MAX_BODY_BYTES. Each meeting contributes:
+      title, date, AI notes (from meeting['notes'] / ['summary']),
+      a one-liner pointing the reader at Granola for the transcript.
+    """
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    parts: List[str] = [
+        f"{len(meetings)} new Granola note(s) for {today}",
+        "",
+    ]
+    for m in meetings:
+        title = m.get("title") or "Untitled meeting"
+        when = (
+            m.get("created_at")
+            or m.get("start_time")
+            or m.get("date")
+            or ""
+        )
+        parts.append(f"### {title}")
+        if when:
+            parts.append(f"_Date: {when}_")
         parts.append("")
-    parts.append("## Transcript")
-    parts.append("")
-    parts.append(transcript or "_(transcript unavailable)_")
-    return "\n".join(parts)
+        notes = extract_notes(m)
+        if notes:
+            parts.append(notes)
+        else:
+            parts.append("_(no AI notes captured)_")
+        parts.append("")
+        parts.append("_(transcript available via Granola app)_")
+        parts.append("")
+    body = "\n".join(parts).rstrip() + "\n"
+    if len(body.encode("utf-8")) > MAX_BODY_BYTES:
+        body = body.encode("utf-8")[:MAX_BODY_BYTES].decode("utf-8", errors="ignore")
+        body += "\n\n_(body truncated at 50KB — open Granola app for full text)_\n"
+    return body
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Granola → Drive + email + Slack")
+    parser = argparse.ArgumentParser(
+        description="Granola → email-only export (silent when nothing new)"
+    )
     parser.add_argument("--recipient", default=os.environ.get(
         "GRANOLA_RECIPIENT_EMAIL", DEFAULT_RECIPIENT))
     parser.add_argument("--sender", default=os.environ.get(
         "GRANOLA_SENDER_ACCOUNT", DEFAULT_SENDER_ACCOUNT))
-    parser.add_argument("--slack-channel", default=os.environ.get(
-        "GRANOLA_SLACK_CHANNEL", DEFAULT_SLACK_CHANNEL))
     parser.add_argument("--lookback-days", type=int, default=DEFAULT_LOOKBACK_DAYS)
     parser.add_argument("--limit", type=int, default=25,
-                        help="max NEW uploads per run (prevents hourly runs "
-                             "from uploading hundreds of notes at once)")
-    parser.add_argument("--dry-run", action="store_true")
+                        help="max NEW notes per run (prevents hourly runs "
+                             "from emailing hundreds at once)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="do not send email and do not write state file")
+    parser.add_argument("--preview", action="store_true",
+                        help="print the would-be email body to stdout and exit")
+    parser.add_argument("--force", action="store_true",
+                        help="ignore state file — re-emit every meeting with notes")
     args = parser.parse_args()
 
     log(f"start; recipient={args.recipient} sender={args.sender} "
-        f"slack={args.slack_channel} limit={args.limit}")
+        f"lookback={args.lookback_days} limit={args.limit} "
+        f"dry_run={args.dry_run} preview={args.preview} force={args.force}")
     token = load_token()
     state = load_state()
-    uploaded = state.setdefault("uploaded", {})
+    emailed = state.setdefault("emailed", {})
 
     try:
         meetings = fetch_all_meetings(token)
     except Exception as exc:  # noqa: BLE001
-        log(f"fetch_recent_meetings failed: {exc}")
-        # Still report what we know — empty pipeline run is itself info.
-        send_email_report(
-            subject=f"[granola-exporter] failed to list meetings ({now_iso()})",
-            body=f"Granola MCP error: {exc}\n\nPipeline state: "
-                 f"{len(uploaded)} previously-uploaded meeting(s).",
-            recipient=args.recipient, sender=args.sender,
-        )
+        log(f"fetch_all_meetings failed: {exc}")
         return 1
 
-    if not meetings:
-        msg = (f"_No Granola meetings found across all probed windows "
-               f"(checked at {now_iso()})._ This can mean the connected "
-               f"account has no recordings yet, or the Granola MCP backend "
-               f"has not synced. Sweep ran: last_30_days, last_week, "
-               f"this_week, plus 11 semantic probes spanning 2022-2026.")
-        log(msg)
-        send_email_report(
-            subject=f"[granola-exporter] no meetings ({now_iso()})",
-            body=msg, recipient=args.recipient, sender=args.sender,
-        )
-        post_slack(args.slack_channel, msg)
+    # Only consider meetings that actually have notes content.
+    with_notes = [m for m in meetings if meeting_has_notes(m)]
+
+    # Apply dedupe against state unless --force.
+    if args.force:
+        candidates = with_notes
+    else:
+        candidates = [
+            m for m in with_notes
+            if (m.get("id") or m.get("meeting_id")) not in emailed
+        ]
+
+    log(f"sweep: {len(meetings)} meetings total, {len(with_notes)} with notes, "
+        f"{len(candidates)} new, {len(emailed)} previously emailed")
+
+    if not candidates:
+        # Silent success — hourly empty runs should not spam the inbox.
+        log("no new notes to email; exiting silently")
         return 0
 
-    new_uploads: List[Dict[str, str]] = []
-    candidates = [m for m in meetings
-                 if (m.get("id") or m.get("meeting_id")) and
-                    (m.get("id") or m.get("meeting_id")) not in uploaded]
-    log(f"sweep: {len(meetings)} unique meetings, {len(candidates)} new, "
-        f"{len(uploaded)} previously exported")
+    # Fetch full detail for each candidate (cheap when list summary already
+    # has notes; safe when only the summary field is present in the detail).
+    detailed: List[Dict[str, Any]] = []
     for meeting in candidates[: args.limit]:
         mid = meeting.get("id") or meeting.get("meeting_id")
         if not mid:
             continue
-        title = meeting.get("title") or "Untitled Granola meeting"
         try:
             detail = fetch_meeting_detail(token, mid)
-            transcript = fetch_meeting_transcript(token, mid)
         except Exception as exc:  # noqa: BLE001
-            log(f"detail/transcript fetch failed for {mid}: {exc}")
+            log(f"detail fetch failed for {mid}: {exc}")
+            detail = meeting
+        merged = dict(meeting)
+        if isinstance(detail, dict):
+            # get_meetings may return {"meetings":[...]} — unwrap if so.
+            inner = detail.get("meetings")
+            if isinstance(inner, list) and inner:
+                merged.update(inner[0] or {})
+            else:
+                merged.update(detail)
+        if not meeting_has_notes(merged):
+            log(f"skipping {mid} — no notes after detail fetch")
             continue
-        body_md = render_markdown(detail if isinstance(detail, dict) else {},
-                                  transcript)
-        if args.dry_run:
-            log(f"dry-run: would upload '{title}' (id={mid})")
-            new_uploads.append({"id": mid, "title": title, "url": "<dry-run>"})
-            continue
-        url = create_gdoc(title, body_md)
-        if url:
-            uploaded[mid] = {"title": title, "url": url, "uploaded_at": now_iso()}
-            save_state(state)
-            new_uploads.append({"id": mid, "title": title, "url": url})
-            log(f"uploaded '{title}' → {url}")
+        merged["id"] = mid
+        detailed.append(merged)
 
-    summary_lines = [
-        f"Granola export run at {now_iso()}",
-        f"Connected account: jleechan@gmail.com (via gog)",
-        f"Recipient: {args.recipient}",
-        f"New uploads: {len(new_uploads)}",
-        "",
-    ]
-    if new_uploads:
-        summary_lines.append("New Google Docs:")
-        for u in new_uploads:
-            summary_lines.append(f"• {u['title']} — {u['url']}")
-    else:
-        summary_lines.append("(No new meetings to upload.)")
-    summary_lines.append("")
-    summary_lines.append(f"Total meetings exported to date: {len(uploaded)}")
-    summary = "\n".join(summary_lines)
+    if not detailed:
+        log("no candidates survived detail fetch; exiting silently")
+        return 0
 
-    send_email_report(
-        subject=f"[granola-exporter] {len(new_uploads)} new doc(s) — {now_iso()}",
-        body=summary, recipient=args.recipient, sender=args.sender,
-    )
+    body = render_email_body(detailed)
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    subject = f"[Granola] {len(detailed)} new note(s) — {today}"
 
-    bullets = "\n".join(f"• <{u['url']}|{u['title']}>" for u in new_uploads)
-    slack_text = (
-        f":open_file_folder: *Granola export* — {len(new_uploads)} new doc(s)\n"
-        f"{bullets if bullets else '_(no new meetings)_'}\n"
-        f"_sent to {args.recipient}_"
-    )
-    post_slack(args.slack_channel, slack_text)
+    if args.preview:
+        sys.stdout.write(f"Subject: {subject}\n")
+        sys.stdout.write(f"To: {args.recipient}\n")
+        sys.stdout.write(f"From (sender account): {args.sender}\n")
+        sys.stdout.write("\n")
+        sys.stdout.write(body)
+        return 0
 
-    log(f"done; {len(new_uploads)} new, {len(uploaded)} total")
+    if args.dry_run:
+        log(f"dry-run: would email {len(detailed)} note(s) to {args.recipient}")
+        log(f"dry-run subject: {subject}")
+        return 0
+
+    if not send_email_report(subject, body, args.recipient, args.sender):
+        log("email send failed")
+        return 2
+
+    # Only mark as emailed after a successful send.
+    for m in detailed:
+        mid = m["id"]
+        emailed[mid] = {
+            "title": m.get("title") or "Untitled",
+            "emailed_at": now_iso(),
+        }
+    save_state(state)
+    log(f"emailed {len(detailed)} note(s) to {args.recipient}; "
+        f"{len(emailed)} total")
     return 0
 
 
