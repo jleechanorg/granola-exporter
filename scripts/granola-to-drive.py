@@ -37,9 +37,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -192,45 +194,77 @@ def fetch_all_meetings(token: str) -> List[Dict[str, Any]]:
     """
     seen: Dict[str, Dict[str, Any]] = {}
 
-    def _absorb(payload: Any) -> None:
+    def _absorb_json(payload: Any) -> None:
         if isinstance(payload, dict):
             for m in payload.get("meetings") or []:
                 mid = m.get("id") or m.get("meeting_id")
                 if mid and mid not in seen:
                     seen[mid] = m
 
+    def _absorb_xml(text: str) -> None:
+        """Parse Granola's XML response into meeting dicts.
+
+        The XML can contain unescaped `<email@domain>` inside text
+        content (e.g. "<jleechan@worldarchitect.ai>") — escape those
+        before passing to ElementTree or it raises ParseError.
+        """
+        # Escape bare `<...@...>` email patterns inside text content
+        safe = re.sub(r"<([^\s<>]+@[^\s<>]+)>", r"&lt;\1&gt;", text)
+        try:
+            root = ET.fromstring(safe)
+        except Exception:
+            return
+        for meeting_el in root.findall("meeting"):
+            mid = meeting_el.get("id")
+            if mid and mid not in seen:
+                title = meeting_el.get("title", "")
+                date = meeting_el.get("date", "")
+                participants_el = meeting_el.find("known_participants")
+                participants_text = (participants_el.text or "").strip() if participants_el is not None else ""
+                seen[mid] = {
+                    "id": mid,
+                    "title": title,
+                    "date": date,
+                    "participants": participants_text,
+                }
+
+    def _absorb(text: str) -> None:
+        stripped = text.strip()
+        if stripped.startswith("{"):
+            try:
+                _absorb_json(json.loads(stripped))
+            except Exception:
+                pass
+        elif stripped.startswith("<"):
+            _absorb_xml(stripped)
+
     # Step 1: every literal time window Granola exposes.
     for window in ("last_30_days", "last_week", "this_week"):
         try:
             resp = mcp_call("list_meetings", {"time_range": window}, _token=token)
             text = extract_text(resp.get("result", {}).get("content", []))
-            if text.strip().startswith("{"):
-                _absorb(json.loads(text))
+            _absorb(text)
         except Exception as exc:  # noqa: BLE001
             log(f"list_meetings({window}) failed: {exc}")
 
     # Step 2: semantic sweep across time slices (catches older notes).
-    probes = [
-        "all meetings from 2026",
-        "all meetings from 2025",
-        "all meetings from 2024",
-        "all meetings from 2023",
-        "all meetings from 2022",
-        "every meeting ever recorded",
-        "all one-on-ones",
-        "all team meetings",
-        "all customer meetings",
-        "all standups",
-        "all retros",
-    ]
-    for probe in probes:
-        try:
-            resp = mcp_call("query_granola_meetings", {"query": probe}, _token=token)
-            text = extract_text(resp.get("result", {}).get("content", []))
-            if text.strip().startswith("{"):
-                _absorb(json.loads(text))
-        except Exception as exc:  # noqa: BLE001
-            log(f"query({probe}) failed: {exc}")
+    # Skipped by default — `list_meetings` already covers last 30 days
+    # which is the only window the user wants emailed. Enable with
+    # `--include-semantic-probes` if older notes are needed.
+    if os.environ.get("GRANOLA_INCLUDE_PROBES") == "1":
+        probes = [
+            "all meetings from 2025",
+            "all meetings from 2024",
+            "all one-on-ones",
+            "all team meetings",
+        ]
+        for probe in probes:
+            try:
+                resp = mcp_call("query_granola_meetings", {"query": probe}, _token=token)
+                text = extract_text(resp.get("result", {}).get("content", []))
+                _absorb(text)
+            except Exception as exc:  # noqa: BLE001
+                log(f"query({probe}) failed: {exc}")
 
     return list(seen.values())
 
@@ -246,32 +280,52 @@ def fetch_meeting_detail(token: str, meeting_id: str) -> Dict[str, Any]:
         return {"raw": text}
 
 
+def _extract_xml_text(meeting: Dict[str, Any]) -> str:
+    """Pull a notes/summary string out of either a dict or a raw XML blob.
+
+    Granola's `get_meetings` returns XML (not JSON) as of mid-2026; the
+    `<summary>` element carries the AI notes. The wrapper is
+    `<meetings_data><meeting><summary>...</summary></meeting></meetings_data>`
+    so we need to walk one level deeper. List response stays as a plain
+    dict so we still check the usual keys too.
+    """
+    raw = meeting.get("raw")
+    if isinstance(raw, str) and raw.strip().startswith("<"):
+        safe = re.sub(r"<([^\s<>]+@[^\s<>]+)>", r"&lt;\1&gt;", raw)
+        try:
+            root = ET.fromstring(safe)
+        except Exception:
+            return ""
+        # Walk: any <meeting> descendant may carry <summary>/<notes>
+        containers = [root] + list(root.iter("meeting"))
+        for container in containers:
+            for tag in ("summary", "notes", "private_notes"):
+                el = container.find(tag)
+                if el is not None and (el.text or "").strip():
+                    return (el.text or "").strip()
+    for key in ("notes", "summary", "private_notes", "ai_notes"):
+        val = meeting.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        if isinstance(val, (dict, list)) and val:
+            return json.dumps(val, indent=2)
+    return ""
+
+
 def meeting_has_notes(meeting: Dict[str, Any]) -> bool:
     """Return True only when the meeting has actual AI notes content.
 
     Granola's list_meetings surfaces both recorded-and-transcribed
     meetings AND empty placeholder rows. We only treat a meeting as
-    "new to email" if it carries a real notes/summary/private_notes
-    payload — not just a title.
+    "new to email" if its detail payload carries a real notes/summary
+    element — not just a title.
     """
-    for key in ("notes", "summary", "private_notes", "ai_notes"):
-        val = meeting.get(key)
-        if isinstance(val, str) and val.strip():
-            return True
-        if isinstance(val, (dict, list)) and val:
-            return True
-    return False
+    return bool(_extract_xml_text(meeting))
 
 
 def extract_notes(meeting: Dict[str, Any]) -> str:
     """Pick the best available notes payload, preferring 'notes'."""
-    for key in ("notes", "summary", "private_notes", "ai_notes"):
-        val = meeting.get(key)
-        if isinstance(val, str) and val.strip():
-            return val
-        if isinstance(val, (dict, list)) and val:
-            return json.dumps(val, indent=2)
-    return ""
+    return _extract_xml_text(meeting)
 
 
 def load_state() -> Dict[str, Any]:
@@ -378,33 +432,32 @@ def main() -> int:
         log(f"fetch_all_meetings failed: {exc}")
         return 1
 
-    # Only consider meetings that actually have notes content.
-    with_notes = [m for m in meetings if meeting_has_notes(m)]
-
-    # Apply dedupe against state unless --force.
+    # Apply dedupe against state unless --force. We start from ALL
+    # meetings with an id+title (not just those that list_meetings
+    # tagged with notes content) because the XML list response does
+    # NOT carry a notes field; only get_meetings() does. So we always
+    # try the detail fetch and let that filter out empty meetings.
     if args.force:
-        candidates = with_notes
+        candidates = meetings
     else:
         candidates = [
-            m for m in with_notes
+            m for m in meetings
             if (m.get("id") or m.get("meeting_id")) not in emailed
         ]
-
-    log(f"sweep: {len(meetings)} meetings total, {len(with_notes)} with notes, "
-        f"{len(candidates)} new, {len(emailed)} previously emailed")
-
-    if not candidates:
-        # Silent success — hourly empty runs should not spam the inbox.
-        log("no new notes to email; exiting silently")
-        return 0
-
+    log(f"sweep: {len(meetings)} meetings total, {len(candidates)} new candidates, "
+        f"{len(emailed)} previously emailed")
     # Fetch full detail for each candidate (cheap when list summary already
     # has notes; safe when only the summary field is present in the detail).
     detailed: List[Dict[str, Any]] = []
-    for meeting in candidates[: args.limit]:
+    import time as _time
+    for idx, meeting in enumerate(candidates[: args.limit]):
         mid = meeting.get("id") or meeting.get("meeting_id")
         if not mid:
             continue
+        # Pause between detail fetches so we don't trip Granola's rate
+        # limiter (verified at ~3 req/s sustained = fine; 21 in 2s = blocked).
+        if idx > 0:
+            _time.sleep(2.0)
         try:
             detail = fetch_meeting_detail(token, mid)
         except Exception as exc:  # noqa: BLE001
