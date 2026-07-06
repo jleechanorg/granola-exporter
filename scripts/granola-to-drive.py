@@ -319,13 +319,30 @@ def meeting_has_notes(meeting: Dict[str, Any]) -> bool:
     meetings AND empty placeholder rows. We only treat a meeting as
     "new to email" if its detail payload carries a real notes/summary
     element — not just a title.
+
+    Rate-limit responses ("Rate limit exceeded") are explicitly NOT
+    treated as "empty notes" — instead `detail_rate_limited(meeting)`
+    returns True so the caller can skip+retry-later without writing
+    an empty-meeting record to the state file.
     """
+    if detail_rate_limited(meeting):
+        return False  # caller path: handle rate-limit separately
     return bool(_extract_xml_text(meeting))
+
+
+def detail_rate_limited(meeting: Dict[str, Any]) -> bool:
+    """Return True when get_meetings returned a rate-limit error."""
+    raw = meeting.get("raw")
+    return isinstance(raw, str) and raw.startswith("Rate limit exceeded")
 
 
 def extract_notes(meeting: Dict[str, Any]) -> str:
     """Pick the best available notes payload, preferring 'notes'."""
     return _extract_xml_text(meeting)
+
+
+# Path for "rate-limited, will retry later" state entries
+RL_PATH = STATE_DIR / "granola-rate-limited.json"
 
 
 def load_state() -> Dict[str, Any]:
@@ -340,6 +357,33 @@ def load_state() -> Dict[str, Any]:
 
 def save_state(state: Dict[str, Any]) -> None:
     STATE_PATH.write_text(json.dumps(state, indent=2, sort_keys=True))
+
+
+def load_rl_state() -> Dict[str, Any]:
+    if not RL_PATH.exists():
+        return {"pending": []}
+    try:
+        return json.loads(RL_PATH.read_text())
+    except Exception:  # noqa: BLE001
+        return {"pending": []}
+
+
+def save_rl_state(state: Dict[str, Any]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    RL_PATH.write_text(json.dumps(state, indent=2, sort_keys=True))
+
+
+def clear_rl_state(ids: set) -> None:
+    """Drop ids from the RL retry-state once they successfully email."""
+    if not ids:
+        return
+    state = load_rl_state()
+    pending = [m for m in state.get("pending", []) if m not in ids]
+    state["pending"] = pending
+    if pending:
+        save_rl_state(state)
+    elif RL_PATH.exists():
+        RL_PATH.unlink()
 
 
 def send_email_report(subject: str, body: str, recipient: str,
@@ -432,6 +476,11 @@ def main() -> int:
         log(f"fetch_all_meetings failed: {exc}")
         return 1
 
+    # Track meetings that hit "Rate limit exceeded" on detail fetch.
+    # They are NOT marked as "no notes" (so they'll retry next run),
+    # and they are NOT marked as "emailed" so they remain candidates.
+    rate_limited_ids: set = set()
+
     # Apply dedupe against state unless --force. We start from ALL
     # meetings with an id+title (not just those that list_meetings
     # tagged with notes content) because the XML list response does
@@ -471,11 +520,19 @@ def main() -> int:
                 merged.update(inner[0] or {})
             else:
                 merged.update(detail)
+        merged["id"] = mid
+        if detail_rate_limited(merged):
+            log(f"skipping {mid} — rate limited (will retry next hourly tick)")
+            rate_limited_ids.add(mid)
+            continue
         if not meeting_has_notes(merged):
             log(f"skipping {mid} — no notes after detail fetch")
             continue
-        merged["id"] = mid
         detailed.append(merged)
+
+    if rate_limited_ids:
+        save_rl_state({"pending": sorted(rate_limited_ids), "updated_at": now_iso()})
+        log(f"recorded {len(rate_limited_ids)} rate-limited meeting(s) for retry")
 
     if not detailed:
         log("no candidates survived detail fetch; exiting silently")
@@ -503,6 +560,7 @@ def main() -> int:
         return 2
 
     # Only mark as emailed after a successful send.
+    emailed_now = {m["id"] for m in detailed}
     for m in detailed:
         mid = m["id"]
         emailed[mid] = {
@@ -510,6 +568,9 @@ def main() -> int:
             "emailed_at": now_iso(),
         }
     save_state(state)
+    # Anything that successfully emailed can be cleared from the
+    # retry queue (it might still be in RL pending from a prior run).
+    clear_rl_state(emailed_now)
     log(f"emailed {len(detailed)} note(s) to {args.recipient}; "
         f"{len(emailed)} total")
     return 0
